@@ -1,83 +1,84 @@
-"""Run the faithful dialogue summarization pipeline."""
+"""Run the QA-guided dialogue summarization experiment on SAMSum."""
 
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from context_builder import build_context
 from qa_decomposition import generate_structured_info
 from saliency import extract_salient_sentences
-from summarizer import summarize_pair
+from summarizer import summarize_baseline, summarize_with_context
 from utils import clean_text
 
 
-SAMPLE_DIALOGUE = """Amanda: I baked cookies for the office party tomorrow.
-Jerry: That's great, but Sam said the party was cancelled because the client meeting moved.
-Amanda: Really? I spent all evening making them.
-Jerry: I know, I'm sorry. Sam forgot to tell everyone.
-Amanda: That's a problem. I could have used the time to finish the report.
-Jerry: Maybe bring them anyway. The team will be happy, and we can discuss the report after lunch.
-Amanda: Fine, I'll bring the cookies and ask Sam to update the calendar.
-Jerry: Thanks. In the end, we should still be ready for the client."""
+DEFAULT_DATASET_NAME = "knkarthick/samsum"
+DEFAULT_OUTPUT_FILE = Path("outputs/samsum_results.jsonl")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Classical NLP + PEGASUS dialogue summarization")
-    parser.add_argument("--input-file", type=Path, help="Optional text file containing a SAMSum-style dialogue")
-    parser.add_argument(
-        "--sample-dialogue",
-        action="store_true",
-        help="Use the built-in toy dialogue instead of loading SAMSum",
-    )
-    parser.add_argument(
-        "--dataset-name",
-        default="knkarthick/samsum",
-        help="HuggingFace dataset name for SAMSum-compatible data",
-    )
+    parser = argparse.ArgumentParser(description="Run QA-style preprocessing + PEGASUS over SAMSum")
+    parser.add_argument("--dataset-name", default=DEFAULT_DATASET_NAME, help="HuggingFace dataset name")
     parser.add_argument("--split", default="test", help="Dataset split to run: train, validation/val, or test")
-    parser.add_argument("--sample-index", type=int, default=0, help="Start index in the selected SAMSum split")
-    parser.add_argument("--limit", type=int, default=1, help="Number of dataset examples to process")
-    parser.add_argument("--output-file", type=Path, help="Optional JSONL file for batch results")
+    parser.add_argument("--limit", type=int, default=None, help="Optional maximum number of examples to process")
+    parser.add_argument("--sample-index", type=int, default=0, help="Start index in the selected split")
+    parser.add_argument("--output-file", type=Path, default=DEFAULT_OUTPUT_FILE, help="JSONL output path")
     parser.add_argument("--saliency-method", default="lexrank", choices=["lexrank", "tfidf"], help="Saliency method")
+    parser.add_argument("--progress-every", type=int, default=50, help="Print status every N samples")
     parser.add_argument(
         "--skip-summarization",
         action="store_true",
-        help="Run classical preprocessing only, without loading PEGASUS",
+        help="Run preprocessing and logging only, without loading PEGASUS",
     )
     args = parser.parse_args()
 
-    examples = _load_examples(args)
-    results: list[dict[str, Any]] = []
+    dataset = _load_dataset_split(args.dataset_name, args.split)
+    examples = _slice_dataset(dataset, start=args.sample_index, limit=args.limit)
+    total = len(examples)
+    if total == 0:
+        raise RuntimeError("No examples selected. Check --split, --sample-index, and --limit.")
 
-    for position, example in enumerate(examples, start=1):
-        result = _run_pipeline(example, args.saliency_method, args.skip_summarization)
-        results.append(result)
-        _print_result(result, position=position, total=len(examples), show_details=len(examples) == 1)
+    args.output_file.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Running {total} SAMSum examples from split '{args.split}'.")
+    print(f"Writing JSONL results to {args.output_file}")
 
-    if args.output_file:
-        _write_jsonl(args.output_file, results)
-        print(f"\nSaved results to {args.output_file}")
+    processed = 0
+    with args.output_file.open("w", encoding="utf-8") as file:
+        for processed, example in enumerate(_progress(examples, total=total), start=1):
+            result = run_pipeline(
+                example=example,
+                saliency_method=args.saliency_method,
+                skip_summarization=args.skip_summarization,
+            )
+            file.write(json.dumps(result, ensure_ascii=False) + "\n")
+            file.flush()
+
+            if args.progress_every > 0 and processed % args.progress_every == 0:
+                print(f"Processed {processed}/{total} examples")
+
+    print(f"Completed {processed}/{total} examples.")
 
 
-def _run_pipeline(example: dict[str, Any], saliency_method: str, skip_summarization: bool) -> dict[str, Any]:
-    dialogue = clean_text(str(example["dialogue"]))
+def run_pipeline(example: dict[str, Any], saliency_method: str, skip_summarization: bool = False) -> dict[str, Any]:
+    """Run the full preprocessing and summarization pipeline for one example."""
+    dialogue = clean_text(str(example.get("dialogue", "")))
+    reference = clean_text(str(example.get("summary", "")))
+
     salient_sentences = extract_salient_sentences(dialogue, method=saliency_method)
-    structured_info = generate_structured_info(dialogue)
-    context = build_context(salient_sentences, structured_info)
+    qa_info = generate_structured_info(dialogue)
+    structured_context = build_context(salient_sentences, qa_info)
 
     result: dict[str, Any] = {
-        "id": example.get("id"),
+        "id": example.get("id", ""),
         "dialogue": dialogue,
-        "reference_summary": example.get("summary", ""),
+        "reference_summary": reference,
         "salient_sentences": salient_sentences,
-        "structured_info": structured_info,
-        "context": context,
+        "qa_context": qa_info,
+        "structured_context": structured_context,
         "baseline_summary": "",
         "guided_summary": "",
-        "summarization_error": "",
     }
 
     if skip_summarization:
@@ -86,128 +87,64 @@ def _run_pipeline(example: dict[str, Any], saliency_method: str, skip_summarizat
         return result
 
     try:
-        summaries = summarize_pair(dialogue, context)
-        result["baseline_summary"] = summaries["baseline"]
-        result["guided_summary"] = summaries["guided"]
+        result["baseline_summary"] = summarize_baseline(dialogue)
+        result["guided_summary"] = summarize_with_context(dialogue, structured_context)
     except RuntimeError as exc:
         result["summarization_error"] = str(exc)
-        result["baseline_summary"] = f"PEGASUS unavailable: {exc}"
-        result["guided_summary"] = f"PEGASUS unavailable: {exc}"
+        result["baseline_summary"] = ""
+        result["guided_summary"] = ""
 
     return result
 
 
-def _print_result(result: dict[str, Any], position: int, total: int, show_details: bool) -> None:
-    if total > 1:
-        print(f"\n================ EXAMPLE {position}/{total} | ID: {result.get('id')} ================")
-
-    print("\n--- INPUT DIALOGUE ---")
-    print(result["dialogue"])
-
-    if result.get("reference_summary"):
-        print("\n--- REFERENCE SUMMARY ---")
-        print(result["reference_summary"])
-
-    print("\n--- SALIENT SENTENCES ---")
-    for sentence in result["salient_sentences"]:
-        print(f"- {sentence}")
-
-    if show_details:
-        print("\n--- STRUCTURED INFO ---")
-        print(json.dumps(result["structured_info"], indent=2, ensure_ascii=False))
-
-        print("\n--- CONTEXT ---")
-        print(result["context"])
-
-    print("\n--- BASELINE SUMMARY ---")
-    print(result["baseline_summary"])
-
-    print("\n--- GUIDED SUMMARY ---")
-    print(result["guided_summary"])
-
-
-def _load_examples(args: argparse.Namespace) -> list[dict[str, Any]]:
-    if args.input_file is not None:
-        return [{"id": "input-file", "dialogue": _load_dialogue(args.input_file), "summary": ""}]
-
-    if args.sample_dialogue:
-        return [{"id": "sample-dialogue", "dialogue": SAMPLE_DIALOGUE, "summary": ""}]
-
-    return _load_samsum_examples(
-        dataset_name=args.dataset_name,
-        split=args.split,
-        start=args.sample_index,
-        limit=args.limit,
-    )
-
-
-def _load_samsum_examples(dataset_name: str, split: str, start: int, limit: int) -> list[dict[str, Any]]:
+def _load_dataset_split(dataset_name: str, split: str):
     try:
         from datasets import load_dataset
     except ImportError as exc:
         raise RuntimeError(
-            "The SAMSum dataset loader requires the 'datasets' package. "
-            "Install it with: python -m pip install datasets"
+            "The SAMSum dataset runner requires the 'datasets' package. "
+            "Install dependencies with: python -m pip install -r requirements.txt"
         ) from exc
 
-    if start < 0:
-        raise ValueError("--sample-index must be >= 0")
-    if limit <= 0:
-        raise ValueError("--limit must be >= 1")
-
-    dataset = _load_split_with_aliases(load_dataset, dataset_name, split)
-    end = min(start + limit, len(dataset))
-    if start >= len(dataset):
-        raise IndexError(f"--sample-index {start} is outside split '{split}' with {len(dataset)} rows")
-
-    examples: list[dict[str, Any]] = []
-    for row in dataset.select(range(start, end)):
-        examples.append(
-            {
-                "id": row.get("id", f"{split}-{len(examples)}"),
-                "dialogue": row["dialogue"],
-                "summary": row.get("summary", ""),
-            }
-        )
-    return examples
-
-
-def _load_split_with_aliases(load_dataset_fn, dataset_name: str, split: str):
     split_aliases = [split]
     if split == "validation":
         split_aliases.append("val")
     elif split == "val":
         split_aliases.append("validation")
 
-    errors: list[Exception] = []
+    dataset = load_dataset(dataset_name)
     for split_name in split_aliases:
-        try:
-            return load_dataset_fn(dataset_name, split=split_name)
-        except Exception as exc:
-            errors.append(exc)
-    raise RuntimeError(
-        f"Could not load split '{split}' from dataset '{dataset_name}'. "
-        f"Last error: {errors[-1]}"
-    )
+        if split_name in dataset:
+            return dataset[split_name]
+    raise RuntimeError(f"Dataset '{dataset_name}' does not contain split '{split}'. Available: {list(dataset)}")
 
 
-def _load_dialogue(input_file: Path | None) -> str:
-    if input_file is None:
-        return SAMPLE_DIALOGUE
-    if not input_file.exists():
-        raise FileNotFoundError(f"Input file not found: {input_file}")
-    return clean_text(input_file.read_text(encoding="utf-8"))
+def _slice_dataset(dataset: Any, start: int, limit: int | None):
+    if start < 0:
+        raise ValueError("--sample-index must be >= 0")
+    if limit is not None and limit <= 0:
+        raise ValueError("--limit must be >= 1 when provided")
+    if start >= len(dataset):
+        raise IndexError(f"--sample-index {start} is outside the split with {len(dataset)} rows")
+
+    end = len(dataset) if limit is None else min(start + limit, len(dataset))
+    return dataset.select(range(start, end))
 
 
-def _write_jsonl(path: Path, results: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as file:
-        for result in results:
-            file.write(json.dumps(result, ensure_ascii=False) + "\n")
+def _progress(examples: Iterable[dict[str, Any]], total: int):
+    try:
+        from tqdm import tqdm
+    except ImportError as exc:
+        raise RuntimeError(
+            "Progress tracking requires the 'tqdm' package. "
+            "Install dependencies with: python -m pip install -r requirements.txt"
+        ) from exc
+
+    return tqdm(examples, total=total, desc="SAMSum", unit="sample")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError, IndexError) as exc:
         raise SystemExit(f"Error: {exc}") from exc

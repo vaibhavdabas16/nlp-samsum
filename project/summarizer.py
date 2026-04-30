@@ -7,6 +7,7 @@ import re
 import json
 import subprocess
 import sys
+import tempfile
 from contextlib import redirect_stdout
 from functools import lru_cache
 from pathlib import Path
@@ -24,7 +25,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+os.environ.setdefault("MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "matplotlib"))
 os.makedirs(os.environ["MPLCONFIGDIR"], exist_ok=True)
 
 
@@ -367,24 +368,15 @@ def _worker_main() -> None:
 
 
 def _build_guided_source(text: str, context: str) -> str:
-    """Convert structured context into a compact PEGASUS-friendly document.
+    input_text = f"""
+Use the following structured question-answer information to generate a faithful and concise summary.
 
-    PEGASUS is a summarization model, not an instruction-following model. It
-    works better when the classical NLP output is presented as concise evidence
-    sentences instead of a long prompt with many section headers.
-    """
-    facts: list[str] = _dialogue_fact_sentences(text)
-    facts.extend(_section_items(context, "Important Sentences")[:5])
-    facts.extend(_event_evidence_items(context)[:6])
-    facts.extend(_single_section_values(context, ["Conflict", "Causality", "Outcome"]))
+{context}
 
-    compact_facts = _dedupe([_strip_bullet(item) for item in facts])
-    evidence = " ".join(compact_facts)
-    dialogue = _filtered_dialogue_text(text)
-
-    if evidence:
-        return clean_text(evidence)
-    return dialogue
+Dialogue:
+{text}
+"""
+    return clean_text(input_text)
 
 
 def _dialogue_fact_sentences(text: str) -> list[str]:

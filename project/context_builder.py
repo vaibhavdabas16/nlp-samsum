@@ -1,100 +1,100 @@
-"""Build a structured summarization context from classical NLP outputs."""
+"""Build QA-style structured summarization context from NLP outputs.
+
+Design goals:
+  - Include ONLY the four high-signal questions (characters, events, conflict, outcome).
+  - Answers must be clean natural language — no "evidence:" fragments.
+  - Replace "Not detected" with domain-appropriate fallbacks.
+  - Keep each answer ≤ 2 lines so PEGASUS context stays short and focused.
+"""
 
 from __future__ import annotations
 
 from typing import Any
 
-from utils import clean_text, safe_list, truncate_words
+from qa_decomposition import QA_QUESTIONS
+from utils import clean_text, safe_list
 
 
-def build_context(sentences: list[str], structured_info: dict[str, Any]) -> str:
-    """Create a readable, low-redundancy context block for PEGASUS."""
+# Human-friendly fallback labels (instead of the generic "Not detected")
+_FALLBACK = {
+    "Who are the main characters?": "Not identified",
+    "What are the key events?": "No key events identified",
+    "What is the main conflict or problem?": "No clear conflict",
+    "What is the final outcome?": "No clear outcome",
+}
+
+
+def build_context(sentences: list[str], qa_info: dict[str, Any]) -> str:
+    """Create a readable QA-style context block for PEGASUS.
+
+    Output format::
+
+        Important Sentences:
+        - ...
+
+        Question-Answer Context:
+
+        Q: Who are the main characters?
+        A: Hannah, Amanda, Betty, Larry
+
+        Q: What are the key events?
+        A: Hannah asks for Betty's number; Amanda cannot find it; ...
+
+        Q: What is the main conflict or problem?
+        A: Hannah cannot get Betty's number
+
+        Q: What is the final outcome?
+        A: Hannah agrees to contact Larry
+    """
     lines: list[str] = ["Important Sentences:"]
-    for sentence in _unique_strings(sentences):
-        lines.append(f"* {sentence}")
-    if len(lines) == 1:
-        lines.append("* Not detected")
+    important_sentences = _unique_strings(sentences)
+    if important_sentences:
+        lines.extend(f"- {sentence}" for sentence in important_sentences)
+    else:
+        lines.append("- No salient sentences detected")
 
     lines.append("")
-    lines.append("Key Information:")
-    lines.extend(_section("Characters", _unique_strings(structured_info.get("characters", []))))
-    lines.extend(_section("Events", _format_events(structured_info.get("events", []))))
-    lines.extend(_section("Relations", _format_relations(structured_info.get("relations", []))))
-    lines.extend(_section("Conflict", _string_or_empty(structured_info.get("conflict"))))
-    lines.extend(_section("Causality", _string_or_empty(structured_info.get("causality"))))
-    lines.extend(_section("Emotions", _format_emotions(structured_info.get("emotions", []))))
-    lines.extend(_section("Outcome", _string_or_empty(structured_info.get("outcome"))))
+    lines.append("Question-Answer Context:")
+
+    for question in _ordered_questions(qa_info):
+        answer = _format_answer(question, qa_info.get(question))
+        lines.append("")
+        lines.append(f"Q: {question}")
+        lines.append(f"A: {answer}")
 
     return "\n".join(lines).strip()
 
 
-def _section(title: str, values: list[str] | str) -> list[str]:
-    lines = [f"{title}:"]
-    if isinstance(values, str):
-        lines.append(values if values else "Not detected")
-        return lines
+# ─────────────────────────────────────────────────────────────────────────────
+# Internal helpers
+# ─────────────────────────────────────────────────────────────────────────────
 
-    unique = _unique_strings(values)
-    if not unique:
-        lines.append("Not detected")
-    else:
-        lines.extend(f"* {value}" for value in unique)
-    return lines
+def _ordered_questions(qa_info: dict[str, Any]) -> list[str]:
+    """Return only the canonical four questions (in canonical order)."""
+    # Strict subset: we only emit questions from QA_QUESTIONS
+    return [q for q in QA_QUESTIONS if q in qa_info]
 
 
-def _format_events(events: Any) -> list[str]:
-    formatted: list[str] = []
-    for event in safe_list(events):
-        if not isinstance(event, dict):
-            if clean_text(str(event)):
-                formatted.append(clean_text(str(event)))
-            continue
-        subject = clean_text(str(event.get("subject", "")))
-        verb = clean_text(str(event.get("verb", "")))
-        obj = clean_text(str(event.get("object", "")))
-        sentence = truncate_words(str(event.get("sentence", "")), 18)
-        core = " ".join(part for part in [subject, verb, obj] if part)
-        if core and sentence:
-            formatted.append(f"{core} (evidence: {sentence})")
-        elif core:
-            formatted.append(core)
-    return formatted[:10]
+def _format_answer(question: str, value: Any) -> str:
+    """Convert a raw QA value into a concise, clean answer string."""
+    fallback = _FALLBACK.get(question, "No information")
 
+    if isinstance(value, str):
+        cleaned = clean_text(value)
+        # Reject empty, the old generic "Not detected", and very short noise
+        if not cleaned or cleaned.lower() in {"not detected", "n/a", "none", ""}:
+            return fallback
+        return cleaned
 
-def _format_relations(relations: Any) -> list[str]:
-    formatted: list[str] = []
-    for relation in safe_list(relations):
-        if not isinstance(relation, dict):
-            if clean_text(str(relation)):
-                formatted.append(clean_text(str(relation)))
-            continue
-        subject = clean_text(str(relation.get("subject", "")))
-        rel = clean_text(str(relation.get("relation", "")))
-        obj = clean_text(str(relation.get("object", "")))
-        if subject and rel and obj:
-            formatted.append(f"{subject} --{rel}--> {obj}")
-    return formatted[:10]
+    if isinstance(value, list | tuple):
+        values = _unique_strings(list(value))
+        return "; ".join(values) if values else fallback
 
-
-def _format_emotions(emotions: Any) -> list[str]:
-    formatted: list[str] = []
-    for item in safe_list(emotions):
-        if not isinstance(item, dict):
-            if clean_text(str(item)):
-                formatted.append(clean_text(str(item)))
-            continue
-        characters = ", ".join(_unique_strings(item.get("characters", []))) or "Unknown"
-        emotion = clean_text(str(item.get("emotion", "neutral")))
-        polarity = clean_text(str(item.get("polarity", "neutral")))
-        evidence = truncate_words(str(item.get("sentence", "")), 16)
-        formatted.append(f"{characters}: {emotion} / {polarity} (evidence: {evidence})")
-    return formatted[:8]
-
-
-def _string_or_empty(value: Any) -> str:
     if value is None:
-        return ""
-    return clean_text(str(value))
+        return fallback
+
+    cleaned = clean_text(str(value))
+    return cleaned if cleaned else fallback
 
 
 def _unique_strings(values: Any) -> list[str]:
